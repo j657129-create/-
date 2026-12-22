@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>作物灌溉提醒小幫手</title>
+<meta name="claude:search" content="依作物、土壤乾濕、降雨機率和氣溫，判斷今天要不要澆水的小工具。可保存判斷紀錄並匯出 CSV。">
+<style>
+:root{color-scheme:light;--bg:#eef5ef;--card:#fff;--ink:#17301f;--muted:#53685a;--line:#b9ccbd;--leaf:#1f6b41;--on:#fff;--water:#155f9c;--wait:#8a5a00;--bad:#b3261e;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#101b14;--card:#18271d;--ink:#e6f1e8;--muted:#a5baab;--line:#3a5042;--leaf:#7fd19f;--on:#0d1a12;--water:#8cc6f5;--wait:#f0c062;--bad:#ff9a92}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#101b14;--card:#18271d;--ink:#e6f1e8;--muted:#a5baab;--line:#3a5042;--leaf:#7fd19f;--on:#0d1a12;--water:#8cc6f5;--wait:#f0c062;--bad:#ff9a92}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,"Noto Sans TC","Microsoft JhengHei",sans-serif}
+main{max-width:34rem;margin:auto;padding:1.25rem}
+h1{font-size:1.6rem;margin:.5rem 0}h2{font-size:1.1rem}
+section,form{background:var(--card);border-radius:12px;padding:1rem;margin:1rem 0}
+label{display:block;margin-bottom:.8rem;font-weight:600}
+select,input{display:block;width:100%;font:inherit;padding:.5rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+button{font:inherit;padding:.5rem 1rem;border-radius:8px;border:1px solid var(--leaf);background:var(--leaf);color:var(--on);cursor:pointer}
+button.sub{background:none;color:var(--leaf)}
+#result b{display:block;font-size:2rem}
+.muted{color:var(--muted);font-size:.9rem}
+.hide{display:none!important}
+#error{color:var(--bad)}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:.9rem}
+td,th{border-bottom:1px solid var(--line);padding:.4rem;text-align:left}
+</style>
+</head>
+<body>
+<main>
+<h1>作物灌溉提醒小幫手</h1>
+<p class="muted">使用方法：手指插進土裡 2–3 公分，選擇乾濕程度，再填天氣資料。判斷數值為專案用的簡化假設，並非農業標準。</p>
+
+<form id="form" novalidate>
+  <label>作物<select id="crop"><option>小白菜</option><option>番茄</option><option>地瓜葉</option></select></label>
+  <label>土壤狀態<select id="soil">
+    <option value="">請選擇</option>
+    <option value="乾">乾：乾鬆，手指幾乎不沾土</option>
+    <option value="微濕">微濕：微涼，沾一點土</option>
+    <option value="很濕">很濕：濕黏，沾很多土</option>
+    <option value="數值">我有濕度計：直接輸入數值</option>
+  </select></label>
+  <label id="moistWrap" class="hide">土壤濕度（0–100%）<input id="moist" type="number" min="0" max="100" step="0.1" inputmode="decimal"></label>
+  <label>降雨機率（0–100%）<input id="rain" type="number" min="0" max="100" inputmode="decimal"></label>
+  <label>氣溫（°C，-10 到 50）<input id="temp" type="number" min="-10" max="50" step="0.1"></label>
+  <p id="error" role="alert"></p>
+  <button>判斷要不要澆水</button>
+</form>
+
+<section id="result" aria-live="polite"><span class="muted">填好資料後，結果會顯示在這裡。</span></section>
+
+<section>
+  <h2>判斷紀錄</h2>
+  <div class="scroll"><table><thead><tr><th>時間</th><th>作物</th><th>土壤</th><th>降雨%</th><th>氣溫</th><th>結果</th></tr></thead><tbody id="rows"></tbody></table></div>
+  <p id="note" class="muted"></p>
+  <button id="csv" class="sub" type="button">匯出 CSV</button>
+  <button id="clear" class="sub" type="button">清除紀錄</button>
+</section>
+</main>
+<script>
+// 各作物的「太乾」門檻（%），以及觸摸結果的代表值
+const LIMIT = { "小白菜": 60, "番茄": 50, "地瓜葉": 40 };
+const SOIL = { "乾": 30, "微濕": 55, "很濕": 80 };
+const KEY = "irrigation-records";
+const $ = id => document.getElementById(id);
+
+// 讀取與儲存紀錄（瀏覽器不允許儲存時，仍可正常操作）
+let records = [];
+try { records = JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(records)); } catch (e) {} };
+
+function render() {
+  $("rows").replaceChildren(...records.map(r => {
+    const tr = document.createElement("tr");
+    r.forEach(v => tr.insertCell().textContent = v);
+    return tr;
+  }));
+  $("note").textContent = records.length ? "" : "目前沒有紀錄。";
+}
+
+$("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const crop = $("crop").value, soil = $("soil").value;
+  const rainText = $("rain").value, tempText = $("temp").value;
+  const rain = Number(rainText), temp = Number(tempText);
+  // 土壤濕度：選「我有濕度計」時用輸入的數值，否則用觸摸選項的代表值
+  const byNumber = soil === "數值", moistText = $("moist").value, moist = Number(moistText);
+  const level = byNumber ? moist : SOIL[soil];
+
+  // 檢查空白與超出範圍
+  let error = "";
+  if (!soil || rainText === "" || tempText === "" || (byNumber && moistText === "")) error = "請填寫土壤狀態（或濕度）、降雨機率和氣溫（只能輸入數字）。";
+  else if (byNumber && (moist < 0 || moist > 100)) error = "土壤濕度超出範圍，請輸入 0–100。";
+  else if (rain < 0 || rain > 100) error = "降雨機率超出範圍，請輸入 0–100。";
+  else if (temp < -10 || temp > 50) error = "氣溫超出範圍，請輸入 -10 到 50。";
+  $("error").textContent = error;
+  if (error) { $("result").textContent = "尚未判斷，請先修正上方欄位。"; return; }
+
+  // 判斷規則
+  let answer, reason, color;
+  if (level >= LIMIT[crop]) {
+    answer = "不用澆"; color = "--leaf";
+    reason = "土壤水分足夠。";
+  } else if (rain >= 70) {
+    answer = "暫緩"; color = "--wait";
+    reason = "土壤偏乾，但很可能下雨，晚一點再檢查。";
+  } else {
+    answer = "要澆水"; color = "--water";
+    reason = "土壤偏乾，降雨機率低於 70%。" + (temp >= 32 ? "天氣熱，建議清晨或傍晚澆。" : "");
+  }
+
+  const b = document.createElement("b");
+  b.textContent = answer; b.style.color = `var(${color})`;
+  const detail = `${crop}：${byNumber ? "濕度" : "代表濕度"} ${level}%，門檻 ${LIMIT[crop]}%。`;
+  $("result").replaceChildren(b, reason, document.createElement("br"), detail);
+
+  // 與最新一筆完全相同（同一天）就不重複記錄
+  const now = new Date().toLocaleString("zh-TW", { hour12: false });
+  const row = [now, crop, byNumber ? `數值 ${moist}%` : soil, rain, temp, answer];
+  const last = records[0];
+  const same = last && last[0].split(" ")[0] === now.split(" ")[0] && last.slice(1).join() === row.slice(1).join();
+  if (!same) { records.unshift(row); save(); }
+  render();
+  if (same) $("note").textContent = "這筆資料和上一筆相同，沒有重複記錄。";
+});
+
+// 匯出 CSV（開頭加 BOM，讓 Excel 正確顯示中文）
+$("csv").addEventListener("click", async () => {
+  if (!records.length) { $("note").textContent = "沒有紀錄可以匯出。"; return; }
+  const text = "\ufeff" + [["時間","作物","土壤","降雨機率","氣溫","結果"], ...records]
+    .map(r => r.map(v => `"${v}"`).join(",")).join("\r\n");
+  try {
+    if (window.claude && window.claude.use) {
+      // 發布在 Claude 上時，使用平台的下載功能
+      const downloads = await window.claude.use("downloads");
+      await downloads.save({ filename: "灌溉紀錄.csv", data: text });
+    } else {
+      // 自己開啟檔案或放在 GitHub Pages 時
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+      a.download = "灌溉紀錄.csv";
+      a.click();
+    }
+  } catch (e) { $("note").textContent = "沒有匯出成功，請再試一次。"; }
+});
+
+// 清除紀錄：需要按兩次確認
+let armed = false;
+$("clear").addEventListener("click", () => {
+  if (armed) { records = []; save(); render(); }
+  armed = !armed;
+  $("clear").textContent = armed ? "再按一次確認清除" : "清除紀錄";
+});
+
+// 選「我有濕度計」才顯示數值欄位
+$("soil").addEventListener("change", () => {
+  $("moistWrap").classList.toggle("hide", $("soil").value !== "數值");
+});
+
+render();
+</script>
+</body>
+</html>
